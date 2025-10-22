@@ -717,64 +717,268 @@ async function showNewShares(){
         .replace(/[^a-z0-9]/g, '');
     }
 
-    function parseLocalHistoryCsv(text){
-      if(typeof text !== 'string') return null;
-      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-      if(!normalized) return null;
-      const lines = normalized.split(/\n+/).map(line => line.trim()).filter(Boolean);
-      if(lines.length < 2) return null;
-      const delim = detectCsvDelimiter(lines[0]);
-      const headerCells = splitCsvLine(lines[0], delim).map(cell => cell.trim());
-      const headerNormalized = headerCells.map(normalizeHeader);
-      const dateIdx = headerNormalized.findIndex(h => h === 'date' || h === 'timestamp' || h === 'time' || h === 'datetime');
-      const priceCandidates = ['adjclose', 'close', 'price', 'last', 'closingprice'];
-      let priceIdx = -1;
-      for(const candidate of priceCandidates){
-        priceIdx = headerNormalized.findIndex(h => h === candidate);
-        if(priceIdx !== -1) break;
+/* Replace or insert the following functions in index.html */
+
+/* Robust CSV parser that normalizes timestamps to milliseconds and returns [{t, p}, ...] */
+function parseLocalHistoryCsv(text){
+  if(typeof text !== 'string' || !text.trim()) return null;
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length);
+  if(lines.length < 1) return null;
+
+  const delim = detectCsvDelimiter(lines[0]);
+  // parse header to try locate date/time and price columns
+  const headerCells = lines[0].split(delim).map(h => (h || '').trim().toLowerCase());
+  let dateIdx = headerCells.findIndex(h => /^(date|time|timestamp|datetime|t)$/.test(h));
+  if(dateIdx === -1) dateIdx = headerCells.findIndex(h => /date|time|timestamp|datetime|t/.test(h));
+  if(dateIdx === -1) dateIdx = 0; // fallback to first column
+
+  let priceIdx = headerCells.findIndex(h => /(price|close|last|adj_close|value)/.test(h));
+  if(priceIdx === -1) {
+    // fallback: try second column if available
+    priceIdx = headerCells.length > 1 ? 1 : (headerCells[0] ? 0 : 1);
+  }
+
+  const out = [];
+  for(let i = 1; i < lines.length; i++){
+    const line = lines[i].trim();
+    if(!line) continue;
+    const cells = line.split(delim).map(c => c.trim());
+    // try to extract timestamp candidate and price candidate
+    let tsRaw = cells[dateIdx] ?? cells[0];
+    let priceRaw = cells[priceIdx] ?? cells[cells.length - 1];
+
+    if(!tsRaw || !priceRaw) continue;
+
+    // Normalize timestamp:
+    let timestamp = Number(tsRaw);
+    if(!Number.isFinite(timestamp)){
+      // try parsing ISO/date strings
+      const parsed = Date.parse(tsRaw);
+      if(Number.isFinite(parsed)) timestamp = parsed;
+      else {
+        // last resort: try to find a numeric token inside the cell
+        const found = (tsRaw.match(/\d{10,13}/) || [])[0];
+        timestamp = found ? Number(found) : NaN;
       }
-      if(priceIdx === -1){
-        priceIdx = headerNormalized.findIndex(h => h.includes('close'));
-      }
-      if(dateIdx === -1 || priceIdx === -1) return null;
-      const out = [];
-      for(let i=1;i<lines.length;i++){
-        const cells = splitCsvLine(lines[i], delim);
-        if(!cells || cells.length <= Math.max(dateIdx, priceIdx)) continue;
-        const dateToken = cells[dateIdx] != null ? String(cells[dateIdx]).trim() : '';
-        if(!dateToken) continue;
-        const timestamp = Date.parse(dateToken);
-        if(!Number.isFinite(timestamp)) continue;
-        const rawPrice = cells[priceIdx] != null ? String(cells[priceIdx]).trim() : '';
-        if(!rawPrice) continue;
-        let normalizedPrice = rawPrice.replace(/\s+/g, '');
-        const commaCount = (normalizedPrice.match(/,/g) || []).length;
-        const dotCount = (normalizedPrice.match(/\./g) || []).length;
-        if(commaCount && !dotCount){
-          normalizedPrice = normalizedPrice.replace(/,/g, '.');
-        }else if(commaCount && dotCount){
-          if(normalizedPrice.lastIndexOf(',') > normalizedPrice.lastIndexOf('.')){
-            normalizedPrice = normalizedPrice.replace(/\./g, '').replace(/,/g, '.');
-          }else{
-            normalizedPrice = normalizedPrice.replace(/,/g, '');
-          }
-        }else{
-          normalizedPrice = normalizedPrice.replace(/,/g, '');
-        }
-        const price = Number.parseFloat(normalizedPrice);
-        if(!Number.isFinite(price) || price <= 0) continue;
-        out.push({ t: timestamp, p: price });
-      }
-      if(out.length < 2) return null;
-      out.sort((a, b) => a.t - b.t);
-      const deduped = [];
-      for(const pt of out){
-        if(!deduped.length || deduped[deduped.length - 1].t !== pt.t){
-          deduped.push(pt);
-        }
-      }
-      return deduped;
     }
+
+    // Heuristic: if timestamp looks like seconds (10 digits), convert to ms
+    if(Number.isFinite(timestamp) && timestamp > 0 && timestamp < 1e11){
+      timestamp = timestamp * 1000;
+    }
+
+    // Normalize price
+    let normalizedPrice = priceRaw.replace(/["']/g,'').trim();
+    if(normalizedPrice.indexOf(',') !== -1 && normalizedPrice.indexOf('.') === -1){
+      // "1,234" style -> remove thousands commas
+      normalizedPrice = normalizedPrice.replace(/,/g, '');
+    }else if(normalizedPrice.indexOf(',') !== -1 && normalizedPrice.indexOf('.') !== -1){
+      // ambiguous; remove thousands commas (assume comma thousands)
+      normalizedPrice = normalizedPrice.replace(/,/g, '');
+    }
+    const price = Number.parseFloat(normalizedPrice);
+
+    if(!Number.isFinite(timestamp) || !Number.isFinite(price) || price <= 0) continue;
+    out.push({ t: timestamp, p: price });
+  }
+
+  if(out.length < 2) return null;
+  out.sort((a,b) => a.t - b.t);
+
+  // dedupe by timestamp
+  const deduped = [];
+  for(const pt of out){
+    if(!deduped.length || deduped[deduped.length - 1].t !== pt.t){
+      deduped.push(pt);
+    }
+  }
+  return deduped;
+}
+
+
+function computePercentSeries(history, cfg){
+  if(!Array.isArray(history) || history.length < 2) return null;
+
+  // Ensure numeric times and prices and filter
+  const cleaned = history
+    .map(pt => ({ t: Number(pt?.t), p: Number(pt?.p) }))
+    .filter(pt => Number.isFinite(pt.t) && Number.isFinite(pt.p));
+
+  if(cleaned.length < 2) return null;
+
+  // Normalize timestamps to milliseconds if they appear to be in seconds
+  const maxT = Math.max(...cleaned.map(pt => pt.t));
+  if(maxT < 1e11){
+    cleaned.forEach(pt => { pt.t = pt.t * 1000; });
+  }
+
+  let subset = cleaned;
+  let anchorTime = subset[0]?.t ?? null;
+
+  if(cfg?.type === 'max'){
+    anchorTime = subset[0]?.t ?? null;
+  }else if(cfg?.type === 'ytd'){
+    const start = new Date(new Date().getFullYear(), 0, 1).getTime();
+    let idx = cleaned.findIndex(pt => pt.t >= start);
+    if(idx === -1){
+      // If no in-year point, fall back to recent window
+      const fallback = Math.max(0, cleaned.length - 260);
+      subset = cleaned.slice(fallback);
+      anchorTime = subset[0]?.t ?? null;
+    }else{
+      // Start exactly at the first in-year point (do NOT use idx-1)
+      anchorTime = cleaned[idx]?.t ?? null;
+      subset = cleaned.slice(Math.max(0, idx));
+    }
+  }else if(Number.isFinite(cfg?.days)){
+    const last = cleaned[cleaned.length - 1]?.t;
+    const windowStart = last - cfg.days * ONE_DAY_MS;
+    let idx = cleaned.findIndex(pt => pt.t >= windowStart);
+    if(idx === -1){
+      const fallback = Math.max(0, cleaned.length - 260);
+      subset = cleaned.slice(fallback);
+      anchorTime = subset[0]?.t ?? null;
+    }else{
+      anchorTime = cleaned[idx]?.t ?? null;
+      // For day-windows, keep one point before window start for smoother continuity
+      const sliceIdx = idx > 0 ? idx - 1 : idx;
+      subset = cleaned.slice(Math.max(0, sliceIdx));
+    }
+  }
+
+  if(!subset || subset.length < 2) return null;
+
+  let basePoint = null;
+  if(anchorTime != null){
+    basePoint = subset.find(pt => pt.t >= anchorTime && Number.isFinite(pt.p) && pt.p !== 0) || null;
+  }
+  if(!basePoint){
+    basePoint = subset.find(pt => Number.isFinite(pt.p) && pt.p !== 0) || null;
+  }
+  if(!basePoint) return null;
+  const base = basePoint.p;
+  if(!Number.isFinite(base) || base === 0) return null;
+
+  const percent = subset.map(pt => ({
+    t: pt.t,
+    value: ((pt.p - base) / base) * 100,
+  }));
+
+  return downsampleSeries(percent, cfg?.maxPoints ?? 80);
+}
+
+/* buildSparkSvg: compute X from real timestamps so points reflect temporal distances */
+function buildSparkSvg(points, gradientId){
+  if(!points || !points.length) return '';
+  const width = 110;
+  const height = 36;
+  // coerce numeric values and timestamps
+  const valid = points
+    .map(pt => ({ t: Number(pt?.t), value: Number(pt?.value ?? pt?.v ?? pt?.p ?? pt?.price) }))
+    .filter(pt => Number.isFinite(pt.value) && Number.isFinite(pt.t));
+
+  if(!valid.length) return '';
+
+  // Normalize timestamps to milliseconds if they look like seconds
+  const maxT = Math.max(...valid.map(pt => pt.t));
+  if(maxT < 1e11){
+    valid.forEach(pt => { pt.t = pt.t * 1000; });
+  }
+
+  let min = 0;
+  let max = 0;
+  for(const pt of valid){
+    if(pt.value < min) min = pt.value;
+    if(pt.value > max) max = pt.value;
+  }
+  if(!Number.isFinite(min) || !Number.isFinite(max)) return '';
+  if(Math.abs(max - min) < 0.001){
+    // pad tiny flat ranges to be visible
+    const adjust = Math.max(1, Math.abs(max) || 1);
+    min -= adjust;
+    max += adjust;
+  }
+  const scaleY = value => {
+    const ratio = (value - min) / (max - min);
+    return height - (ratio * height);
+  };
+
+  const times = valid.map(pt => pt.t);
+  if(!times.length) return '';
+
+  const minT = Math.min(...times);
+  const maxT2 = Math.max(...times);
+  const span = maxT2 - minT;
+
+  // Compute coordinates using real time distances for X
+  const coords = valid.map((pt, idx) => {
+    let x;
+    if(span > 0){
+      x = ((pt.t - minT) / span) * width;
+    }else if(valid.length > 1){
+      // fallback to equal spacing if all timestamps identical
+      x = (width / (valid.length - 1)) * idx;
+    }else{
+      x = width;
+    }
+    const y = scaleY(pt.value);
+    return { x, y, t: pt.t };
+  });
+
+  const zeroY = scaleY(0);
+
+  // Build line path and area path using precise x positions
+  let linePath = '';
+  let areaPath = '';
+  if(coords.length === 1){
+    const p = coords[0];
+    linePath = `M ${p.x.toFixed(2)} ${p.y.toFixed(2)} L ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+    areaPath = `M ${p.x.toFixed(2)} ${height} L ${p.x.toFixed(2)} ${p.y.toFixed(2)} L ${p.x.toFixed(2)} ${height} Z`;
+  }else{
+    // line
+    for(let i = 0; i < coords.length; i++){
+      const p = coords[i];
+      if(i === 0){
+        linePath += `M ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+      }else{
+        linePath += ` L ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+      }
+    }
+    // area: start at first.x, bottom -> up through points -> down to last.x,bottom -> close
+    const first = coords[0];
+    const last = coords[coords.length - 1];
+    areaPath += `M ${first.x.toFixed(2)} ${height.toFixed(2)} L ${first.x.toFixed(2)} ${first.y.toFixed(2)}`;
+    for(let i = 1; i < coords.length; i++){
+      const p = coords[i];
+      areaPath += ` L ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+    }
+    areaPath += ` L ${last.x.toFixed(2)} ${height.toFixed(2)} Z`;
+  }
+
+  // zero line span across the actual x domain
+  const minX = coords[0]?.x ?? 0;
+  const maxX = coords[coords.length - 1]?.x ?? width;
+  const zeroLine = (zeroY >= 0 && zeroY <= height)
+    ? `<line class="spark-zero" x1="${minX.toFixed(2)}" y1="${zeroY.toFixed(2)}" x2="${maxX.toFixed(2)}" y2="${zeroY.toFixed(2)}"></line>`
+    : '';
+
+  const markup = `
+    <div class="spark" aria-hidden="true">
+      <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="currentColor" stop-opacity="0.25"></stop>
+            <stop offset="100%" stop-color="currentColor" stop-opacity="0"></stop>
+          </linearGradient>
+        </defs>
+        ${zeroLine}
+        <path class="spark-area" d="${areaPath.trim()}" fill="url(#${gradientId})"></path>
+        <path class="spark-line" d="${linePath.trim()}" vector-effect="non-scaling-stroke"></path>
+      </svg>
+    </div>
+  `;
+  return markup.trim();
+}
 
     function ensureLocalHistory(row){
       const isinRaw = (row?.isin || '').trim();
@@ -847,58 +1051,6 @@ async function showNewShares(){
       return out;
     }
 
-    function computePercentSeries(history, cfg){
-      if(!Array.isArray(history) || history.length < 2) return null;
-      const cleaned = history.filter(pt => pt && Number.isFinite(pt.t) && Number.isFinite(pt.p));
-      if(cleaned.length < 2) return null;
-      let subset = cleaned;
-      let anchorTime = subset[0]?.t ?? null;
-      if(cfg?.type === 'max'){
-        anchorTime = subset[0]?.t ?? null;
-      }else if(cfg?.type === 'ytd'){
-        const start = new Date(new Date().getFullYear(), 0, 1).getTime();
-        let idx = cleaned.findIndex(pt => pt.t >= start);
-        if(idx === -1){
-          const fallback = Math.max(0, cleaned.length - 260);
-          subset = cleaned.slice(fallback);
-          anchorTime = subset[0]?.t ?? null;
-        }else{
-          anchorTime = cleaned[idx]?.t ?? null;
-          const sliceIdx = idx > 0 ? idx - 1 : idx;
-          subset = cleaned.slice(Math.max(0, sliceIdx));
-        }
-      }else if(Number.isFinite(cfg?.days)){
-        const last = cleaned[cleaned.length - 1]?.t;
-        const windowStart = last - cfg.days * ONE_DAY_MS;
-        let idx = cleaned.findIndex(pt => pt.t >= windowStart);
-        if(idx === -1){
-          const fallback = Math.max(0, cleaned.length - 260);
-          subset = cleaned.slice(fallback);
-          anchorTime = subset[0]?.t ?? null;
-        }else{
-          anchorTime = cleaned[idx]?.t ?? null;
-          const sliceIdx = idx > 0 ? idx - 1 : idx;
-          subset = cleaned.slice(Math.max(0, sliceIdx));
-        }
-      }
-      if(!subset || subset.length < 2) return null;
-      let basePoint = null;
-      if(anchorTime != null){
-        basePoint = subset.find(pt => pt.t >= anchorTime && Number.isFinite(pt.p) && pt.p !== 0) || null;
-      }
-      if(!basePoint){
-        basePoint = subset.find(pt => Number.isFinite(pt.p) && pt.p !== 0) || null;
-      }
-      if(!basePoint) return null;
-      const base = basePoint.p;
-      if(!Number.isFinite(base) || base === 0) return null;
-      const percent = subset.map(pt => ({
-        t: pt.t,
-        value: ((pt.p - base) / base) * 100,
-      }));
-      return downsampleSeries(percent, cfg?.maxPoints ?? 80);
-    }
-
     function buildSparkSeriesMap(history){
       const out = {};
       for(const [field, cfg] of Object.entries(SPARK_FIELD_CONFIG)){
@@ -925,80 +1077,6 @@ async function showNewShares(){
         }
       }
       return null;
-    }
-
-    function buildSparkSvg(points, gradientId){
-      if(!points || !points.length) return '';
-      const width = 110;
-      const height = 36;
-      const valid = points.filter(pt => pt && Number.isFinite(pt.value));
-      if(!valid.length) return '';
-      let min = 0;
-      let max = 0;
-      for(const pt of valid){
-        if(pt.value < min) min = pt.value;
-        if(pt.value > max) max = pt.value;
-      }
-      if(!Number.isFinite(min) || !Number.isFinite(max)) return '';
-      if(Math.abs(max - min) < 0.001){
-        const adjust = Math.max(1, Math.abs(max) || 1);
-        min -= adjust;
-        max += adjust;
-      }
-      const scaleY = value => {
-        const ratio = (value - min) / (max - min);
-        return height - (ratio * height);
-      };
-      const times = valid.map(pt => pt.t).filter(t => Number.isFinite(t));
-      if(!times.length) return '';
-      const minT = Math.min(...times);
-      const maxT = Math.max(...times);
-      const span = maxT - minT;
-      const coords = valid.map((pt, idx) => {
-        let x;
-        if(span > 0){
-          x = ((pt.t - minT) / span) * width;
-        }else if(valid.length > 1){
-          x = (width / (valid.length - 1)) * idx;
-        }else{
-          x = width;
-        }
-        const y = scaleY(pt.value);
-        return { x, y };
-      });
-      const zeroY = scaleY(0);
-      let linePath = '';
-      coords.forEach((pt, idx) => {
-        linePath += (idx === 0 ? 'M' : 'L') + pt.x.toFixed(2) + ' ' + pt.y.toFixed(2) + ' ';
-      });
-      const first = coords[0];
-      const last = coords[coords.length - 1];
-      let areaPath = `M${first.x.toFixed(2)} ${zeroY.toFixed(2)} `;
-      coords.forEach(pt => {
-        areaPath += `L${pt.x.toFixed(2)} ${pt.y.toFixed(2)} `;
-      });
-      areaPath += `L${last.x.toFixed(2)} ${zeroY.toFixed(2)} Z`;
-      const minX = coords.reduce((acc, pt) => Math.min(acc, pt.x), first.x);
-      const maxX = coords.reduce((acc, pt) => Math.max(acc, pt.x), first.x);
-      const zeroLine = zeroY >=0 && zeroY <= height
-        ? `<line class="spark-zero" x1="${minX.toFixed(2)}" y1="${zeroY.toFixed(2)}" x2="${maxX.toFixed(2)}" y2="${zeroY.toFixed(2)}"></line>`
-        : '';
-      const markup = `
-        <div class="spark" aria-hidden="true">
-          <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">
-            <defs>
-              <linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="currentColor" stop-opacity="0.25"></stop>
-                <stop offset="100%" stop-color="currentColor" stop-opacity="0"></stop>
-              </linearGradient>
-            </defs>
-            ${zeroLine}
-            <path class="spark-area" d="${areaPath.trim()}" fill="url(#${gradientId})"></path>
-            <path class="spark-line" d="${linePath.trim()}" vector-effect="non-scaling-stroke"></path>
-          </svg>
-        </div>
-      `;
-      return markup.trim();
     }
 
     function renderSpark(row, field){
